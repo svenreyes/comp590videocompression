@@ -18,6 +18,22 @@ use toy_ac::symbol_model::VectorCountSymbolModel;
 
 use ffmpeg_sidecar::event::StreamTypeSpecificData::Video;
 
+/// Number of arithmetic coding contexts (based on |left - above|).
+const NUM_CONTEXTS: usize = 16;
+
+/// Median of three bytes (used for spatial + temporal prediction).
+fn median3(a: u8, b: u8, c: u8) -> u8 {
+    let mut v = [a, b, c];
+    v.sort();
+    v[1]
+}
+
+/// Choose context index 0..NUM_CONTEXTS from left and above (use 128 for missing).
+fn context_id(left: u8, above: u8) -> usize {
+    let diff = (left as i32 - above as i32).unsigned_abs() as usize;
+    (diff / 16).min(NUM_CONTEXTS - 1)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Make sure ffmpeg is installed
     ffmpeg_sidecar::download::auto_download().unwrap();
@@ -105,8 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut enc = Encoder::new();
 
-    // Set up arithmetic coding context(s)
-    let mut pixel_difference_pdf = VectorCountSymbolModel::new((0..=255).collect());
+    // 16 contexts based on |left - above| (smooth vs edge)
+    let mut contexts: Vec<VectorCountSymbolModel<u8>> = (0..NUM_CONTEXTS)
+        .map(|_| VectorCountSymbolModel::new((0..=255).collect()))
+        .collect();
 
     // Process frames
     for frame in iter.filter_frames() {
@@ -124,17 +142,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for c in 0..width {
                     let pixel_index = (r * width + c) as usize;
 
-                    // Encode difference with same pixel in prior frame.
-                    // Normalize and modulate difference to 8-bit range.
-                    let pixel_difference = (((current_frame[pixel_index] as i32)
-                        - (prior_frame[pixel_index] as i32))
-                        + 256)
-                        % 256;
+                    let left = if c > 0 {
+                        current_frame[(r * width + c - 1) as usize]
+                    } else {
+                        128
+                    };
+                    let above = if r > 0 {
+                        current_frame[((r - 1) * width + c) as usize]
+                    } else {
+                        128
+                    };
+                    let prior = prior_frame[pixel_index];
 
-                    enc.encode(&pixel_difference, &pixel_difference_pdf, &mut bw);
+                    let pred = median3(left, above, prior);
+                    let res = ((current_frame[pixel_index] as i32 - pred as i32) + 256) % 256;
+                    let res_u8 = res as u8;
 
-                    // Update context
-                    pixel_difference_pdf.incr_count(&pixel_difference);
+                    let ctx = context_id(left, above);
+                    enc.encode(&res_u8, &contexts[ctx], &mut bw);
+                    contexts[ctx].incr_count(&res_u8);
                 }
             }
 
@@ -178,41 +204,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut dec = Decoder::new();
 
-        let mut pixel_difference_pdf = VectorCountSymbolModel::new((0..=255).collect());
+        let mut contexts: Vec<VectorCountSymbolModel<u8>> = (0..NUM_CONTEXTS)
+            .map(|_| VectorCountSymbolModel::new((0..=255).collect()))
+            .collect();
 
         // Set up initial prior frame as uniform medium gray
-        let mut prior_frame = vec![128 as u8; (width * height) as usize];
+        let mut prior_frame = vec![128_u8; (width * height) as usize];
+        let mut decoded_frame = vec![0_u8; (width * height) as usize];
 
-        'outer_loop: 
-        for frame in iter.filter_frames() {
+        'outer_loop: for frame in iter.filter_frames() {
             if frame.frame_num < skip_count + count {
                 if verbose {
                     print!("Checking frame: {} ... ", frame.frame_num);
                 }
 
-                let current_frame: Vec<u8> = frame.data; // <- raw pixel y values
+                let current_frame: Vec<u8> = frame.data;
 
-                // Process pixels in row major order.
                 for r in 0..height {
                     for c in 0..width {
                         let pixel_index = (r * width + c) as usize;
-                        let decoded_pixel_difference = dec.decode(&pixel_difference_pdf, &mut br).to_owned();
-                        pixel_difference_pdf.incr_count(&decoded_pixel_difference);
 
-                        let pixel_value = (prior_frame[pixel_index] as i32 + decoded_pixel_difference) % 256;
+                        let left = if c > 0 {
+                            decoded_frame[(r * width + c - 1) as usize]
+                        } else {
+                            128
+                        };
+                        let above = if r > 0 {
+                            decoded_frame[((r - 1) * width + c) as usize]
+                        } else {
+                            128
+                        };
+                        let prior = prior_frame[pixel_index];
 
-                        if pixel_value != current_frame[pixel_index] as i32 {
+                        let pred = median3(left, above, prior);
+                        let ctx = context_id(left, above);
+                        let decoded_res = dec.decode(&contexts[ctx], &mut br).to_owned();
+                        contexts[ctx].incr_count(&decoded_res);
+
+                        let pixel_value = ((pred as i32 + decoded_res as i32) + 256) % 256;
+                        decoded_frame[pixel_index] = pixel_value as u8;
+
+                        if decoded_frame[pixel_index] != current_frame[pixel_index] {
                             println!(
                                 " error at ({}, {}), should decode {}, got {}",
-                                c, r, current_frame[pixel_index], pixel_value
+                                c, r, current_frame[pixel_index], decoded_frame[pixel_index]
                             );
                             println!("Abandoning check of remaining frames");
                             break 'outer_loop;
                         }
                     }
                 }
-                println!("correct.");
-                prior_frame = current_frame;
+                if verbose {
+                    println!("correct.");
+                }
+                prior_frame = decoded_frame.clone();
             } else {
                 break 'outer_loop;
             }
